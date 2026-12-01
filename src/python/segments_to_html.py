@@ -15,7 +15,9 @@
 # limitations under the License.
 #
 
+import argparse
 import datetime
+import json
 import math
 import os
 import pickle
@@ -403,7 +405,10 @@ def compute_time_metrics(checkpoints, commits, full_flush_events, segments, star
         del_pct = 100.0 * cur_del_count / cur_max_doc
     elif what == "commit":
       # this is external (user-called) commit
-      index_file_count = item[2]
+      # item is (timestamp, thread_name, index_file_count or None, seg_details...); keep the previous
+      # file count when this commit's is unknown
+      if item[2] is not None:
+        index_file_count = item[2]
       commit_seg_names = set()
       commit_size_mb = 0
       for seg_details in item[3:]:
@@ -532,12 +537,40 @@ Dygraph.onDOMready(function onDOMready() {
   return time_aggs
 
 
-def main():
-  if len(sys.argv) != 3:
-    raise RuntimeError(f"usage: {sys.executable} -u segments_to_html.py segments.pk out.html")
+def parse_args():
+  parser = argparse.ArgumentParser(
+    description="Render a segments.pk (written by infostream_to_segments.py) as an interactive HTML timeline of segment flushes and merges",
+    usage=f"{sys.executable} -u segments_to_html.py segments.pk out.html [options]",
+  )
+  parser.add_argument("segments_file")
+  parser.add_argument("html_file")
+  parser.add_argument(
+    "--x-pixels-per-sec",
+    type=float,
+    default=None,
+    help="horizontal scale (default: 3.0, lowered so the plot is at most --max-width pixels wide)",
+  )
+  parser.add_argument("--max-width", type=int, default=40000, help="max plot width in pixels when --x-pixels-per-sec is not given (default: 40000)")
+  parser.add_argument(
+    "--px-per-level",
+    type=float,
+    default=None,
+    help="vertical pixels per segment row (default: derived from the max number of concurrently live segments, 4..24)",
+  )
+  parser.add_argument(
+    "--max-merge-lines",
+    type=int,
+    default=12,
+    help="merges with more input segments than this are drawn as one shaded fan instead of one line per input (default: 12)",
+  )
+  return parser.parse_args()
 
-  segments_file_in = sys.argv[1]
-  html_file_out = sys.argv[2]
+
+def main():
+  args = parse_args()
+
+  segments_file_in = args.segments_file
+  html_file_out = args.html_file
   if os.path.exists(html_file_out):
     raise RuntimeError(f"please remove {html_file_out} first")
 
@@ -556,52 +589,96 @@ def main():
   padding_x = 5
   padding_y = 2
 
-  # x_pixels_per_sec = (whole_width - 2*padding_x) / (end_abs_time - start_abs_time).total_seconds()
-  x_pixels_per_sec = 3.0
-  # print(f'{x_pixels_per_sec=}')
+  # TODO: agg_metrics starts at negative seconds now ...
+  # min_start_abs_time = start_abs_time
+  min_start_abs_time = min(segment.start_time for segment in segments)
+  span_sec = max(1.0, (end_abs_time - min_start_abs_time).total_seconds())
 
-  # whole_width = 100 * 1024
-  whole_width = int(x_pixels_per_sec * (end_abs_time - start_abs_time).total_seconds() + 2 * padding_x)
-  whole_height = 1800
+  # The plot is drawn at its natural pixel size inside a scrolling div (it used to be squashed into the
+  # browser window's height, which made busy traces, e.g. 1000+ concurrently live segments, unreadable).
+  # Cap the width so a long trace (hours) stays a sane size; zoom in with the X slider / ctrl+wheel.
+  if args.x_pixels_per_sec is not None:
+    x_pixels_per_sec = args.x_pixels_per_sec
+  else:
+    x_pixels_per_sec = min(3.0, args.max_width / span_sec)
+  print(f"{x_pixels_per_sec=:.3f}")
+
+  whole_width = int(math.ceil(x_pixels_per_sec * span_sec)) + 2 * padding_x + 20
+
+  # whole_height depends on the number of levels (rows), which is only known after the segments are
+  # assigned to levels below, so the SVG header uses this placeholder, replaced when writing the file:
+  whole_height_placeholder = "@@WHOLE_HEIGHT@@"
 
   gv = graphviz.Digraph(comment=f"Segments from {segments_file_in}", graph_attr={"rankdir": "LR"})
 
-  w('<html style="height:100%">')
+  flush_seg_count = sum(1 for segment in segments if type(segment.source) is str and segment.source.startswith("flush"))
+  merge_seg_count = len(segments) - flush_seg_count
+
+  w("<!DOCTYPE html>")
+  w("<html>")
   w("<head>")
+  w('<meta charset="utf-8">')
+  w(f"<title>Segments: {os.path.basename(segments_file_in)}</title>")
   # w('<script src="https://cdn.jsdelivr.net/npm/fabric@latest/dist/index.min.js"></script>')
+  w("""<style>
+  html, body { height: 100%; margin: 0; font-family: sans-serif; }
+  #toolbar { position: fixed; top: 0; left: 0; right: 0; min-height: 30px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 3px 8px;
+              background: #f4f4f4; border-bottom: 1px solid #ccc; font-size: 13px; z-index: 20; white-space: nowrap; }
+  #toolbar input[type=range] { width: 140px; }
+  #toolbar button { font-size: 12px; }
+  #divit { position: absolute; top: 35px; left: 0; right: 0; bottom: 0; overflow: auto; }
+  #axis { position: sticky; top: 0; height: 24px; z-index: 5; background: rgba(255, 255, 255, 0.92); border-bottom: 1px solid #ccc; }
+  #axis text { font-size: 11px; fill: #333; }
+  #it { display: block; }
+  .panel { position: fixed; top: 64px; z-index: 15; background: rgba(255, 255, 255, 0.9); border: 1px solid #bbb; border-radius: 4px;
+            font-size: 12px; max-height: calc(100vh - 80px); overflow: auto; padding: 0 6px; pointer-events: none; }
+  .panel:empty { display: none; }
+  .panel pre { margin: 4px 0; }
+  #details { left: 8px; }
+  #details2 { right: 8px; }
+  .hidepanels .panel { display: none; }
+  .sw { display: inline-block; width: 14px; height: 10px; margin: 0 3px 0 6px; vertical-align: middle; border: 1px solid #999; }
+  #labelsvg text { font-family: sans-serif; paint-order: stroke; stroke-linejoin: round; }
+  .segl { fill: #fff; stroke: rgba(0, 0, 0, 0.75); stroke-width: 2.5px; }
+  .fanl { font-size: 13px; font-weight: bold; fill: #000; stroke: #fff; stroke-width: 4px; }
+</style>""")
   w("</head>")
-  w('<body style="height:95%; padding:0; margin:5">')
-  w('<div sytle="position: relative;">')
-  w("<form>")
-  w('<div style="position: absolute; y: 0; display: flex; justify-content: flex-end; z-index:11">')
-  w('Zoom:&nbsp;<input type="range" id="zoomSlider" min="0.5" max="3" value="1" step=".01" style="width:300px;"/>')
-  w("</div>")
-  w("</form>")
-  w("")
-  w('<div id="details" style="position:absolute;left: 5;top: 5; z-index:10; background: rgba(255, 255, 255, 0.85); font-size: 18; font-weight: bold;"></div>')
-  w('<div id="details2" style="position:absolute; right:0; display: flex; justify-content: flex-end; z-index:10; background: rgba(255, 255, 255, 0.85); font-size: 18; font-weight: bold;"></div>')
-
-  w('<div id="divit" align=left style="position:absolute; left:5; top:5; overflow:scroll;height:100%;width:100%">')
-
+  w("<body>")
+  w('<div id="toolbar">')
   w(
-    f'<svg preserveAspectRatio="none" id="it" viewBox="0 0 {whole_width + 400} {whole_height + 100}" width="{whole_width}" height="{whole_height}" xmlns="http://www.w3.org/2000/svg" style="height:100%">'
+    f"<b>{os.path.basename(segments_file_in)}</b><span>{len(segments):,} segments ({flush_seg_count:,} flushed, {merge_seg_count:,} merged), "
+    f"{infostream_to_segments.sec_to_time_delta(span_sec)}, {min_start_abs_time:%Y-%m-%d %H:%M:%S} &rarr; {end_abs_time:%H:%M:%S}, "
+    f"max <span id=maxlive></span> live</span>"
   )
-  # w(f'<svg id="it" viewBox="0 0 {whole_width+400} {whole_height + 100}" width={whole_width} height={whole_height} xmlns="http://www.w3.org/2000/svg" style="height:100%">')
-  # w(f'<svg id="it" width={whole_width} height={whole_height} xmlns="http://www.w3.org/2000/svg" style="height:100%">')
-  # w(f'<svg id="it" width={whole_width} height={whole_height} xmlns="http://www.w3.org/2000/svg" style="height:100%">')
+  w('<span>Zoom X <input type="range" id="zoomX" min="-7" max="3" value="0" step="0.01"/></span>')
+  w('<span>Y <input type="range" id="zoomY" min="-7" max="3" value="0" step="0.01"/></span>')
+  w('<button id="fitBtn" title="whole trace in the window">Fit</button>')
+  w('<button id="fitYBtn" title="all rows in the window height">Fit height</button>')
+  w('<button id="oneBtn" title="natural size">1:1</button>')
+  w('<label><input type="checkbox" id="panelsChk" checked/>details</label>')
+  w(
+    f'<span><span class="sw" style="background:{flush_color}"></span>flush<span class="sw" style="background:{flush_by_ram_color}"></span>flush-by-RAM'
+    f'<span class="sw" style="background:{merge_color}"></span>merge<span class="sw" style="background:{merge_dawn_color}"></span>being written'
+    f'<span class="sw" style="background:{merge_dusk_color}"></span>being merged away<span class="sw" style="background:{full_flush_color}"></span>full flush'
+    f'<span class="sw" style="background:{merge_on_commit_color}"></span>merge-on-commit<span class="sw" style="background:#bbb"></span>big merge fan-in</span>'
+  )
+  w('<span style="color:#666">ctrl+wheel: zoom X, ctrl+alt+wheel: zoom Y, shift+click: copy link</span>')
+  w("</div>")
+  w("")
+  w('<div id="details" class="panel"></div>')
+  w('<div id="details2" class="panel"></div>')
 
-  min_start_abs_time = None
-  # TODO: agg_metrics starts at negative seconds now ...
-  # min_start_abs_time = start_abs_time
+  w('<div id="divit">')
+  w(f'<div id="axis" style="width:{whole_width}px"><svg id="axissvg" height="24" width="{whole_width}" xmlns="http://www.w3.org/2000/svg"></svg></div>')
+
+  w('<div id="plotwrap" style="position:relative">')
+  w(f'<svg preserveAspectRatio="none" id="it" viewBox="0 0 {whole_width} {whole_height_placeholder}" width="{whole_width}" height="{whole_height_placeholder}" xmlns="http://www.w3.org/2000/svg">')
 
   by_flush_ord = {}
   by_moc_ord = {}
 
   # coalesce by flush/moc ord so we can present some details about each moc/ff
   for segment in segments:
-    if min_start_abs_time is None or segment.start_time < min_start_abs_time:
-      min_start_abs_time = segment.start_time
-
     flush_ord = segment.full_flush_ord
     if flush_ord is not None:
       if flush_ord not in by_flush_ord:
@@ -629,31 +706,26 @@ def main():
       continue
 
     x0 = padding_x + x_pixels_per_sec * (start_time - min_start_abs_time).total_seconds()
-    y0 = 0
     x1 = padding_x + x_pixels_per_sec * (end_time - min_start_abs_time).total_seconds()
-    y1 = whole_height
     # w(f'  <rect fill="cyan" fill-opacity=0.2 x={x0:.2f} y={y0:.2f} width={x1-x0:.2f} height="{y1-y0:.2f}"/>')
     flush_id = f"ff_{flush_ord}"
-    w(f'  <rect fill="{full_flush_color}" x={x0:.2f} y={y0:.2f} width={x1 - x0:.2f} height={y1 - y0:.2f} seg_name="{flush_id}" id="{flush_id}"/>')
+    w(f'  <rect fill="{full_flush_color}" x={x0:.2f} y=0 width={x1 - x0:.2f} height="100%" seg_name="{flush_id}" id="{flush_id}"/>')
 
   w("\n\n  <!-- merge-on-commit events -->")
   for moc_ord, (start_time, end_time) in enumerate(merge_during_commit_events):
     if end_time is None:
       continue
     x0 = padding_x + x_pixels_per_sec * (start_time - min_start_abs_time).total_seconds()
-    y0 = 0
     x1 = padding_x + x_pixels_per_sec * (end_time - min_start_abs_time).total_seconds()
-    y1 = whole_height
     # w(f'  <rect fill="orange" fill-opacity=0.2 x={x0:.2f} y={y0:.2f} width={x1-x0:.2f} height="{y1-y0:.2f}"/>')
     moc_id = f"moc_{moc_ord}"
-    w(f'  <rect fill="{merge_on_commit_color}" x={x0:.2f} y={y0:.2f} width={x1 - x0:.2f} height={y1 - y0:.2f} seg_name="{moc_id}" id="{moc_id}"/>')
+    w(f'  <rect fill="{merge_on_commit_color}" x={x0:.2f} y=0 width={x1 - x0:.2f} height="100%" seg_name="{moc_id}" id="{moc_id}"/>')
 
   # w('var textbox = null;')
   # w('// so we can intersect mouse point with boxes:')
   # w(f'var ps = new PlanarSet();')
 
   print(f"{(end_abs_time - start_abs_time).total_seconds()} total seconds")
-  y_pixels_per_log_mb = 4
 
   segment_name_to_level = {}
 
@@ -835,37 +907,70 @@ def main():
       max_level = max(level, max_level)
 
   # print(f'{max_level=}')
-  y_pixels_per_level = whole_height / (1 + max_level)
+  num_levels = max_level + 1
+
+  # Size each row (level) from the data instead of squeezing all rows into a fixed 1800 pixels: with
+  # many (e.g. 1000+) concurrently live segments that left ~1 pixel per row while every segment was
+  # drawn at least 7 pixels tall, so rows overlapped into one solid block and hovering picked the
+  # wrong segment.
+  if args.px_per_level is not None:
+    y_pixels_per_level = args.px_per_level
+  else:
+    y_pixels_per_level = min(24.0, max(4.0, 12000.0 / num_levels))
+  whole_height = int(math.ceil(y_pixels_per_level * num_levels)) + 2 * padding_y
+  print(f"{num_levels=} {y_pixels_per_level=:.2f} {whole_width=} {whole_height=}")
+
+  # segment height within its row: log-scaled by size so big segments stand out, never taller than the row
+  row_height = y_pixels_per_level - (padding_y if y_pixels_per_level >= 8 else 1)
+  max_size_mb = max([segment.size_mb for segment in segments if segment.size_mb is not None] + [1.0])
+
+  def segment_height(size_mb):
+    if size_mb is None:
+      # this likely means the merge was still in-flight when the InfoStream ended:
+      size_mb = 100.0
+    frac = math.log1p(max(0.0, size_mb)) / math.log1p(max_size_mb)
+    return max(min(2.0, row_height), row_height * (0.3 + 0.7 * frac))
+
+  def level_bottom_y(level):
+    return whole_height - padding_y - y_pixels_per_level * level
+
+  def time_to_x(timestamp):
+    return padding_x + x_pixels_per_sec * (timestamp - min_start_abs_time).total_seconds()
+
+  def get_light_timestamp(segment):
+    for timestamp, event, line_number in segment.events:
+      if event == "light":
+        return timestamp
+    return None
+
+  # inline labels: [x, y_bottom, width, height, text, short_text, css class]; drawn by JS into an unscaled overlay
+  # SVG so they stay crisp at any X/Y zoom, and only when they fit inside their segment at the current zoom
+  labels = []
+
+  # merge lines are drawn after all segments, in their own group, so they never hide a segment or steal
+  # its mouse-over
+  line_l = []
+
+  # merged segment name -> [x_dusk, y_min, y_max, input count] for merges with too many inputs to draw one
+  # line each (e.g. a forceMerge(1) of hundreds of segments): drawn as one shaded fan instead
+  fans = {}
 
   for segment in segments:
     level = segment_name_to_level[segment.name]
     # print(f'{(segment.start_time - min_start_abs_time).total_seconds()}')
 
-    light_timestamp = None
+    light_timestamp = get_light_timestamp(segment)
 
-    for timestamp, event, line_number in segment.events:
-      if event == "light":
-        light_timestamp = timestamp
-        break
-
-    x0 = padding_x + x_pixels_per_sec * (segment.start_time - min_start_abs_time).total_seconds()
+    x0 = time_to_x(segment.start_time)
     if segment.end_time is None:
       t1 = end_abs_time
     else:
       t1 = segment.end_time
-    x1 = padding_x + x_pixels_per_sec * (t1 - min_start_abs_time).total_seconds()
+    x1 = time_to_x(t1)
 
-    if segment.size_mb is None:
-      # this likely means the merge was still in-flight when the InfoStream ended:
-      size_mb = 100.0
-      # raise RuntimeError(f'segment {segment.name} has size_mb=None')
-    else:
-      size_mb = segment.size_mb
+    height = segment_height(segment.size_mb)
 
-    height = min(y_pixels_per_level - padding_y, y_pixels_per_log_mb * math.log(size_mb / 2.0))
-    height = max(7, height)
-
-    y1 = whole_height - int(y_pixels_per_level * level)
+    y1 = level_bottom_y(level)
     y0 = y1 - height
     if type(segment.source) is str and segment.source.startswith("flush"):
       if segment.source == "flush-by-RAM":
@@ -875,12 +980,12 @@ def main():
     else:
       color = merge_color
 
-    w(f'\n  <rect id="{segment.name}" x={x0:.2f} y={y0:.2f} width={x1 - x0:.2f} height={height:.2f} rx=4 fill="{color}" seg_name="{segment.name}"/>')
-    # w(f'\n  <rect id="{segment.name}" x={x0:.2f} y={y0:.2f} width={x1-x0:.2f} height={height:.2f} rx=4 fill="{color}"/>')
+    rx = min(4.0, height / 3)
+    w(f'\n  <rect id="{segment.name}" x={x0:.2f} y={y0:.2f} width={x1 - x0:.2f} height={height:.2f} rx={rx:.1f} fill="{color}" seg_name="{segment.name}"/>')
 
     # dawn: shade the time segment is being written, before it's lit:
     if light_timestamp is not None:
-      x_light = padding_x + x_pixels_per_sec * (light_timestamp - min_start_abs_time).total_seconds()
+      x_light = time_to_x(light_timestamp)
 
       if color == flush_by_ram_color:
         new_color = flush_by_ram_dawn_color
@@ -889,8 +994,8 @@ def main():
       else:
         new_color = merge_dawn_color
 
-      w("  <!--dawn:-->")
-      w(f'  <rect x={x0:.2f} y={y0:.2f} width={x_light - x0:.2f} height={height:.2f} rx=4 fill="{new_color}" seg_name="{segment.name}"/>')
+      if x_light - x0 >= 0.3:
+        w(f'  <rect x={x0:.2f} y={y0:.2f} width={x_light - x0:.2f} height={height:.2f} rx={rx:.1f} fill="{new_color}" seg_name="{segment.name}"/>')
 
     if segment.merged_into is not None:
       # dusk: this segment was merged away eventually
@@ -902,43 +1007,67 @@ def main():
         new_color = merge_dusk_color
       dusk_timestamp = segment.merged_into.start_time
       assert dusk_timestamp < t1
-      x_dusk = padding_x + x_pixels_per_sec * (dusk_timestamp - min_start_abs_time).total_seconds()
-      w("  <!--dusk:-->")
-      w(f'  <rect x={x_dusk:.2f} y={y0:.2f} width={x1 - x_dusk:.2f} height={height:.2f} rx=4 fill="{new_color}" seg_name="{segment.name}"/>')
+      x_dusk = time_to_x(dusk_timestamp)
+      if x1 - x_dusk >= 0.3:
+        w(f'  <rect x={x_dusk:.2f} y={y0:.2f} width={x1 - x_dusk:.2f} height={height:.2f} rx={rx:.1f} fill="{new_color}" seg_name="{segment.name}"/>')
 
-      light_timestamp2 = None
-
-      for timestamp2, event2, line_number2 in segment.merged_into.events:
-        if event2 == "light":
-          light_timestamp2 = timestamp2
-          break
+      light_timestamp2 = get_light_timestamp(segment.merged_into)
 
       if light_timestamp2 is not None:
-        merge_level = segment_name_to_level[segment.merged_into.name]
+        if len(segment.merged_into.source[1]) > args.max_merge_lines:
+          fan = fans.get(segment.merged_into.name)
+          if fan is None:
+            fans[segment.merged_into.name] = [x_dusk, y0, y1, 1]
+          else:
+            fan[0] = min(fan[0], x_dusk)
+            fan[1] = min(fan[1], y0)
+            fan[2] = max(fan[2], y1)
+            fan[3] += 1
+        else:
+          merge_height = segment_height(segment.merged_into.size_mb)
+          y_merge_mid = level_bottom_y(segment_name_to_level[segment.merged_into.name]) - merge_height / 2
+          x_light_merge = time_to_x(light_timestamp2)
 
-        merge_height = min(y_pixels_per_level - padding_y, y_pixels_per_log_mb * math.log(segment.merged_into.size_mb))
-        merge_height = max(5, merge_height)
+          # draw line segment linking segment into its merged segment
+          line_l.append(f'  <line x1="{x_dusk:.2f}" y1="{y0 + height / 2:.2f}" x2="{x_light_merge:.2f}" y2="{y_merge_mid:.2f}"/>')
 
-        y1a = whole_height - int(y_pixels_per_level * merge_level) - merge_height
+    # label segments inline (shown only once wide enough at the current zoom) so they can be read without hovering
+    if segment.size_mb is not None and x1 - x0 >= 20:
+      short_label = f"{segment.name} {segment.size_mb:,.0f} MB"
+      label = short_label
+      if segment.max_doc is not None:
+        label += f", {segment.max_doc / 1000000:.2f}M docs"
+      label += f", {infostream_to_segments.sec_to_time_delta((t1 - segment.start_time).total_seconds())}"
+      labels.append([round(x0, 1), round(y1, 1), round(x1 - x0, 1), round(height, 1), label, short_label, "segl"])
 
-        x_light_merge = padding_x + x_pixels_per_sec * (light_timestamp2 - min_start_abs_time).total_seconds()
+  w('\n  <g id="mergelines" stroke="#333" stroke-opacity="0.4" stroke-width="1" pointer-events="none">')
+  for line in line_l:
+    w(line.replace("/>", ' vector-effect="non-scaling-stroke"/>'))
+  w("  </g>")
 
-        # draw line segment linking segment into its merged segment
-        # w(f'  <line id="line{segment.name}{segment.merged_into.name}" x1="{x_dusk}" y1="{y0 + height/2}" x2="{x_light_merge}" y2="{y1a+merge_height/2}" stroke="darkgray" stroke-width="2" stroke-dasharray="20,20"/>')
-        w(f'  <line id="line{segment.name}{segment.merged_into.name}" x1="{x_dusk}" y1="{y0 + height / 2}" x2="{x_light_merge}" y2="{y1a + merge_height / 2}" stroke="black" stroke-width="1"/>')
-
-        if False:
-          w('var l = document.createElementNS("http://www.w3.org/2000/svg", "line");')
-          w('l.setAttribute("id", ");')
-          w(f'l.setAttribute("x1", {x_dusk});')
-          w(f'l.setAttribute("y1", {y0 + y_pixels_per_level / 2});')
-          w(f'l.setAttribute("x2", {x_light_merge});')
-          w(f'l.setAttribute("y2", {y1a - y_pixels_per_level / 2});')
-          w("mysvg.appendChild(l);")
+  w('\n  <g id="mergefans" pointer-events="none">')
+  for merged_name, (x_dusk, y_min, y_max, input_count) in fans.items():
+    merged = segment_name_to_segment[merged_name]
+    x_light_merge = time_to_x(get_light_timestamp(merged))
+    merge_height = segment_height(merged.size_mb)
+    y_merge_bottom = level_bottom_y(segment_name_to_level[merged_name])
+    y_merge_top = y_merge_bottom - merge_height
+    w(f'  <polygon points="{x_dusk:.2f},{y_min:.2f} {x_light_merge:.2f},{y_merge_top:.2f} {x_light_merge:.2f},{y_merge_bottom:.2f} {x_dusk:.2f},{y_max:.2f}" fill="#999" fill-opacity="0.22"/>')
+    w(f'  <line x1="{x_dusk:.2f}" y1="{y_min:.2f}" x2="{x_dusk:.2f}" y2="{y_max:.2f}" stroke="#333" stroke-width="2" vector-effect="non-scaling-stroke"/>')
+    if merged.max_doc is not None:
+      docs = f", {merged.max_doc / 1000000:.2f}M docs"
+    else:
+      docs = ""
+    merge_sec = (get_light_timestamp(merged) - merged.start_time).total_seconds()
+    fan_label = f"{input_count:,} segments \u2192 {merged_name} (merge took {infostream_to_segments.sec_to_time_delta(merge_sec)}{docs})"
+    labels.append([round(x_dusk, 1), round(y_min, 1), 0, 0, fan_label, fan_label, "fanl"])
+  w("  </g>")
 
   # w('canvas.on("mouse:over", show_segment_details);')
   # w('canvas.on("mouse:out", function(e) {canvas.remove(textbox);  textbox = null;});')
   w("</svg>")
+  w(f'<svg id="labelsvg" width="{whole_width}" height="{whole_height}" xmlns="http://www.w3.org/2000/svg" style="position:absolute; left:0; top:0; pointer-events:none"></svg>')
+  w("</div>")
   w("</div>")
   w("<script>")
   w("const time_window_details_map = new Map();")
@@ -1025,23 +1154,183 @@ def main():
     w(f'seg_details2_map.set("{segment.name}", {segment.to_verbose_string(min_start_abs_time, end_abs_time, False)!r});')
     w(f'seg_details3_map.set("{segment.name}", {segment.to_verbose_string(min_start_abs_time, end_abs_time, True)!r});')
 
-  w("""
+  w(f"const plot_labels = {json.dumps(labels, ensure_ascii=False)};")
+  base_sec_of_day = min_start_abs_time.hour * 3600 + min_start_abs_time.minute * 60 + min_start_abs_time.second + min_start_abs_time.microsecond / 1000000
+  w(f"""
   const top_details = document.getElementById('details');
   const top_details2 = document.getElementById('details2');
-  slider = document.getElementById('zoomSlider');
-  svg = document.getElementById('it');
+  const plot_width = {whole_width};
+  const plot_height = {whole_height};
+  const plot_x_pixels_per_sec = {x_pixels_per_sec};
+  const plot_padding_x = {padding_x};
+  const plot_base_sec_of_day = {base_sec_of_day:.3f};
+  document.getElementById('maxlive').textContent = "{num_levels:,}";
+  const plot_svg = document.getElementById('it');
+  const scroll_div = document.getElementById('divit');
+  const axis_div = document.getElementById('axis');
+  const axis_svg = document.getElementById('axissvg');
+  const label_svg = document.getElementById('labelsvg');
+  const merge_lines = document.getElementById('mergelines');
+  const toolbar = document.getElementById('toolbar');
+  const zoom_x_slider = document.getElementById('zoomX');
+  const zoom_y_slider = document.getElementById('zoomY');
+  var zoom_x = 1.0;
+  var zoom_y = 1.0;
 
-  slider.addEventListener('input', function() {
-    zoom = slider.value;
+  function format_clock(sec, with_seconds) {{
+    sec = ((sec % 86400) + 86400) % 86400;
+    const hr = Math.floor(sec / 3600);
+    const mn = Math.floor((sec - hr * 3600) / 60);
+    const sc = Math.floor(sec - hr * 3600 - mn * 60);
+    var s = String(hr).padStart(2, '0') + ":" + String(mn).padStart(2, '0');
+    if (with_seconds) {{
+      s += ":" + String(sc).padStart(2, '0');
+    }}
+    return s;
+  }}
+
+  // time axis (sticky at the top of the scrolling area), labeled with the wall clock of the InfoStream;
+  // only the visible ticks are drawn
+  function draw_axis() {{
+    const px_per_sec = plot_x_pixels_per_sec * zoom_x;
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200];
+    var step = steps[steps.length - 1];
+    for (const s of steps) {{
+      if (s * px_per_sec >= 80) {{
+        step = s;
+        break;
+      }}
+    }}
+    const t_start = (scroll_div.scrollLeft / zoom_x - plot_padding_x) / plot_x_pixels_per_sec;
+    const t_end = ((scroll_div.scrollLeft + scroll_div.clientWidth) / zoom_x - plot_padding_x) / plot_x_pixels_per_sec;
+    var t = Math.ceil((plot_base_sec_of_day + t_start) / step) * step - plot_base_sec_of_day;
+    var s = "";
+    for (; t <= t_end; t += step) {{
+      const x = (plot_padding_x + t * plot_x_pixels_per_sec) * zoom_x;
+      s += '<line x1="' + x + '" y1="15" x2="' + x + '" y2="24" stroke="#333"/>';
+      s += '<text x="' + (x + 3) + '" y="12">' + format_clock(plot_base_sec_of_day + t, step < 60) + '</text>';
+    }}
+    axis_svg.innerHTML = s;
+  }}
+
+  // inline labels, drawn in screen pixels (so never stretched), only for the visible area and only when the
+  // label fits inside its segment at the current zoom
+  var labels_pending = false;
+  function draw_labels() {{
+    labels_pending = false;
+    const left = scroll_div.scrollLeft - 50, right = scroll_div.scrollLeft + scroll_div.clientWidth + 50;
+    const top = scroll_div.scrollTop - 50, bottom = scroll_div.scrollTop + scroll_div.clientHeight + 50;
+    var s = "";
+    for (const [x, y, wd, ht, text, short_text, cls] of plot_labels) {{
+      const px = x * zoom_x, py = y * zoom_y, pw = wd * zoom_x, ph = ht * zoom_y;
+      if (px > right || py < top || py - ph > bottom) {{
+        continue;
+      }}
+      if (cls == "fanl") {{
+        // keep the fan label inside the plot: right-align it at the fan when it would run off the right edge
+        const fits_right = px + 6 + text.length * 13 * 0.62 <= plot_width * zoom_x;
+        s += '<text class="fanl" text-anchor="' + (fits_right ? 'start' : 'end') + '" x="' + (fits_right ? px + 6 : px - 6) + '" y="' + Math.max(14, py - 5) + '">' + text + '</text>';
+        continue;
+      }}
+      if (px + pw < left || ph < 9) {{
+        continue;
+      }}
+      const font_size = Math.min(11, ph - 2);
+      const char_width = font_size * 0.6;
+      var label = null;
+      if (text.length * char_width + 8 <= pw) {{
+        label = text;
+      }} else if (short_text.length * char_width + 8 <= pw) {{
+        label = short_text;
+      }}
+      if (label != null) {{
+        s += '<text class="segl" style="font-size:' + font_size + 'px" x="' + (px + 4) + '" y="' + (py - (ph - font_size) / 2 - 1.5) + '">' + label + '</text>';
+      }}
+    }}
+    label_svg.innerHTML = s;
+  }}
+  function schedule_labels() {{
+    if (!labels_pending) {{
+      labels_pending = true;
+      requestAnimationFrame(draw_labels);
+    }}
+  }}
+
+  // keep the scroll area / panels below the (possibly wrapped) toolbar
+  function layout() {{
+    scroll_div.style.top = toolbar.offsetHeight + "px";
+    top_details.style.top = (toolbar.offsetHeight + 30) + "px";
+    top_details2.style.top = (toolbar.offsetHeight + 30) + "px";
+  }}
+
+  // zoom X and Y independently, keeping the point under (client_x, client_y) (default: the center) still
+  function set_zoom(new_zoom_x, new_zoom_y, client_x, client_y) {{
+    new_zoom_x = Math.min(8, Math.max(1 / 128, new_zoom_x));
+    new_zoom_y = Math.min(8, Math.max(1 / 128, new_zoom_y));
+    const r = scroll_div.getBoundingClientRect();
+    if (client_x == null) {{
+      client_x = r.left + scroll_div.clientWidth / 2;
+      client_y = r.top + scroll_div.clientHeight / 2;
+    }}
+    const axis_height = axis_div.offsetHeight;
+    const plot_x = (scroll_div.scrollLeft + client_x - r.left) / zoom_x;
+    const plot_y = (scroll_div.scrollTop + client_y - r.top - axis_height) / zoom_y;
+    zoom_x = new_zoom_x;
+    zoom_y = new_zoom_y;
+    plot_svg.setAttribute("width", plot_width * zoom_x);
+    plot_svg.setAttribute("height", plot_height * zoom_y);
+    axis_div.style.width = (plot_width * zoom_x) + "px";
+    axis_svg.setAttribute("width", plot_width * zoom_x);
+    label_svg.setAttribute("width", plot_width * zoom_x);
+    label_svg.setAttribute("height", plot_height * zoom_y);
+    // zoomed far out, hundreds of thin merge lines would pile up into a solid mass: fade them
+    merge_lines.setAttribute("stroke-opacity", (0.08 + 0.32 * Math.min(1, zoom_x / 0.5)).toFixed(3));
+    scroll_div.scrollLeft = plot_x * zoom_x - (client_x - r.left);
+    scroll_div.scrollTop = plot_y * zoom_y + axis_height - (client_y - r.top);
+    zoom_x_slider.value = Math.log2(zoom_x);
+    zoom_y_slider.value = Math.log2(zoom_y);
+    draw_axis();
+    draw_labels();
+  }}
+
+  zoom_x_slider.addEventListener('input', function() {{ set_zoom(Math.pow(2, zoom_x_slider.value), zoom_y); }});
+  zoom_y_slider.addEventListener('input', function() {{ set_zoom(zoom_x, Math.pow(2, zoom_y_slider.value)); }});
+  document.getElementById('fitBtn').addEventListener('click', function() {{
+    set_zoom((scroll_div.clientWidth - 2) / plot_width, (scroll_div.clientHeight - axis_div.offsetHeight - 2) / plot_height);
+    scroll_div.scrollLeft = 0;
+    scroll_div.scrollTop = 0;
+    draw_axis();
+  }});
+  document.getElementById('fitYBtn').addEventListener('click', function() {{
+    set_zoom(zoom_x, (scroll_div.clientHeight - axis_div.offsetHeight - 2) / plot_height);
+    scroll_div.scrollTop = 0;
+  }});
+  document.getElementById('oneBtn').addEventListener('click', function() {{ set_zoom(1, 1); }});
+  document.getElementById('panelsChk').addEventListener('change', function(evt) {{
+    document.body.classList.toggle("hidepanels", !evt.target.checked);
+  }});
+  scroll_div.addEventListener('wheel', function(evt) {{
+    if (evt.ctrlKey || evt.metaKey) {{
+      evt.preventDefault();
+      const factor = Math.exp(-evt.deltaY * 0.002);
+      if (evt.altKey) {{
+        set_zoom(zoom_x, zoom_y * factor, evt.clientX, evt.clientY);
+      }} else {{
+        set_zoom(zoom_x * factor, zoom_y, evt.clientX, evt.clientY);
+      }}
+    }}
+  }}, {{passive: false}});
+  scroll_div.addEventListener('scroll', function() {{ draw_axis(); schedule_labels(); }});
+  window.addEventListener('resize', function() {{ layout(); draw_axis(); schedule_labels(); }});
+  // do not leave stale hover details covering the plot
+  plot_svg.addEventListener('mouseleave', function() {{ top_details.innerHTML = ""; top_details2.innerHTML = ""; }});
+
+  layout();
+  // segments are stacked from the bottom (row 0) up: start scrolled to the bottom-left
+  scroll_div.scrollTop = scroll_div.scrollHeight;
+  draw_axis();
+  draw_labels();
   """)
-  w('    console.log("zoom=" + zoom);')
-  # w(f'    var new_view_box = "0 0 " + ({whole_width+400}/zoom) + " " + ({whole_height+100}/zoom);')
-  w(f'    var new_view_box = "0 0 " + ({whole_width + 400}/zoom) + " " + ({whole_height + 100}/zoom);')
-  # svg.style.transform = `scale(${zoom})`;
-  w('    svg.setAttribute("viewBox", new_view_box);')
-  w(f'    svg.setAttribute("width", {whole_width}*zoom);')
-  w(f'    svg.setAttribute("height", {whole_height}*zoom);')
-  w("  });")
   w("</script>")
   w("""
 <script>
@@ -1121,6 +1410,10 @@ def main():
   mydiv = document.getElementById("divit");
 
   mysvg.onmousedown = function(evt) {
+    // shift+click copies a link to this exact spot (plain clicks are left alone so dragging/scrolling is not interrupted)
+    if (!evt.shiftKey) {
+      return;
+    }
     var text = document.location.href.split('#')[0] + "#pos=" + (mydiv.scrollLeft + evt.clientX) + "," + evt.clientY;
     navigator.clipboard.writeText(text).then(function() {
       alert('Link copied! ' + text)
@@ -1245,6 +1538,8 @@ def main():
       x_cursor = document.createElementNS(svgns, "line");
       x_cursor.setAttribute("stroke", "black");
       x_cursor.setAttribute("stroke-width", "1");
+      x_cursor.setAttribute("vector-effect", "non-scaling-stroke");
+      x_cursor.setAttribute("pointer-events", "none");
       mysvg.appendChild(x_cursor);
     }
     x_cursor.setAttribute("x1", transformed_point.x);
@@ -1357,7 +1652,7 @@ def main():
   w("</html>")
 
   with open(html_file_out, "w") as f:  # noqa: FURB103
-    f.write("\n".join(_l))
+    f.write("\n".join(_l).replace(whole_height_placeholder, str(whole_height)))
 
 
 if __name__ == "__main__":

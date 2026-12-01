@@ -1085,7 +1085,10 @@ def main():
           timestamp = parse_timestamp(m.group(1))
           thread_name = m.group(2)
           seg_details = parse_seg_details(m.group(3))
-          commits.append((timestamp, thread_name) + tuple(seg_details))
+          # (timestamp, thread_name, index_file_count, seg_details...): the file count is filled in by the
+          # later "done all syncs" line, and stays None if that line never comes (e.g. the InfoStream ends
+          # mid-commit), so readers can always find the segments at [3:]
+          commits.append((timestamp, thread_name, None) + tuple(seg_details))
           # print(f"startCommit: {seg_details}")
           continue
 
@@ -1102,8 +1105,9 @@ def main():
           timestamp = parse_timestamp(m.group(1))
           thread_name = m.group(2)
           s = m.group(3).split(", ")
-          # insert number of files in the commit:
-          commits[-1] = commits[-1][:2] + (len(s),) + commits[-1][2:]
+          # set the number of files in the commit (once: ignore a sync line with no pending commit)
+          if len(commits) > 0 and commits[-1][2] is None:
+            commits[-1] = commits[-1][:2] + (len(s),) + commits[-1][3:]
           continue
 
         m = re_merge_size_vs_estimate.match(line)

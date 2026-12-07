@@ -313,7 +313,7 @@ def makeSegmentTrace(runLogDir, infoStreamLogFile, name):
     subprocess.check_call([sys.executable, f"{pyDir}/infostream_to_segments.py", infoStreamLogFile, pkFile])
     subprocess.check_call([sys.executable, f"{pyDir}/segments_to_html.py", pkFile, htmlFile])
     print(f"segment trace for {name}: {htmlFile}")
-  except Exception:
+  except Exception:  # noqa: BLE001
     print(f"WARNING: failed to create segment trace for {name}; continuing")
     traceback.print_exc()
 

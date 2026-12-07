@@ -918,4 +918,9 @@ KNOWN_CHANGES = [
     "https://github.com/mikemccand/luceneutil/issues/616: randomLabel is no longer indexed as a regular field (only as a RandomLabel facet)",
     "https://github.com/mikemccand/luceneutil/issues/616: randomLabel is no longer indexed as a regular field (only as a RandomLabel facet)",
   ),
+  (
+    "2026-12-07",
+    "https://github.com/mikemccand/luceneutil/issues/651: IndexWriter infoStream (verbose) now enabled for all nightly indices, to create segment traces; may impact indexing throughput",
+    "https://github.com/mikemccand/luceneutil/issues/651: IndexWriter infoStream (verbose) now enabled for all nightly indices (and the NRT test), to create segment traces; may impact indexing throughput",
+  ),
 ]

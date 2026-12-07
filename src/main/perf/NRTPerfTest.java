@@ -343,8 +343,12 @@ public class NRTPerfTest {
 
     conf.setMergedSegmentWarmer(new MergedReaderWarmer(field));
 
+    if (Boolean.getBoolean("nrt.infoStream")) {
+      // nightly benchmark sets this so we can build a segment trace (infostream_to_segments.py) of the NRT run:
+      conf.setInfoStream(new org.apache.lucene.util.PrintStreamInfoStream(System.out));
+    }
+
     final IndexWriter w = new IndexWriter(dir, conf);
-    // w.setInfoStream(System.out);
 
     IndexThreads.UpdatesListener updatesListener = new IndexThreads.UpdatesListener() {
         long startTimeNS;

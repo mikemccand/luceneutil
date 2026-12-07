@@ -286,6 +286,9 @@ def buildIndex(r, runLogDir, desc, index, logFile):
 
   fail_if_java_exceptions(f"buildIndex:{desc}", newLogFileName)
 
+  if REAL:
+    makeSegmentTrace(runLogDir, newLogFileName, logFile.replace(".log", ""))
+
   if "(fast)" in desc:
     # don't run checkIndex: we rollback in the end
     pass
@@ -295,6 +298,24 @@ def buildIndex(r, runLogDir, desc, index, logFile):
     checkIndex(r, indexPath, checkLogFileName)
 
   return indexPath, indexTimeSec, bytesIndexed, indexAtClose, profilerResults, jfrFile
+
+
+def makeSegmentTrace(runLogDir, infoStreamLogFile, name):
+  """Parses the IndexWriter infoStream in the log into <name>.segments.pk, then renders <name>.segments.html,
+  both under runLogDir.  Never fails the nightly run: the parser is regex based."""
+  pkFile = f"{runLogDir}/{name}.segments.pk"
+  htmlFile = f"{runLogDir}/{name}.segments.html"
+  try:
+    for f in (pkFile, htmlFile):
+      if os.path.exists(f):
+        os.remove(f)
+    pyDir = f"{constants.BENCH_BASE_DIR}/src/python"
+    subprocess.check_call([sys.executable, f"{pyDir}/infostream_to_segments.py", infoStreamLogFile, pkFile])
+    subprocess.check_call([sys.executable, f"{pyDir}/segments_to_html.py", pkFile, htmlFile])
+    print(f"segment trace for {name}: {htmlFile}")
+  except Exception:
+    print(f"WARNING: failed to create segment trace for {name}; continuing")
+    traceback.print_exc()
 
 
 def checkIndex(r, indexPath, checkLogFileName):
@@ -334,7 +355,7 @@ reNRTReopenTime = re.compile("^Reopen: +([0-9.]+) msec$", re.MULTILINE)  # noqa:
 def runNRTTest(r, indexPath, runLogDir):
   open("body10.tasks", "w").write("Term: body:10\n")
 
-  cmd = '%s -classpath "%s" perf.NRTPerfTest %s "%s" multi "%s" 17 %s %s %s %s %s update 5 no 0.0 body10.tasks' % (
+  cmd = '%s -Dnrt.infoStream=true -classpath "%s" perf.NRTPerfTest %s "%s" multi "%s" 17 %s %s %s %s %s update 5 no 0.0 body10.tasks' % (
     constants.JAVA_COMMAND,
     benchUtil.classPathToString(benchUtil.getClassPath(NIGHTLY_DIR)),
     DIR_IMPL,
@@ -352,6 +373,9 @@ def runNRTTest(r, indexPath, runLogDir):
   runCommand(cmd)
 
   fail_if_java_exceptions("runNRTTest", logFile)
+
+  # NRT run's infoStream is interleaved in nrt.log; the parser skips lines it does not recognize
+  makeSegmentTrace(runLogDir, logFile, "nrt-test")
 
   times = []
   for s in reNRTReopenTime.findall(open(logFile, encoding="utf-8").read()):
@@ -593,7 +617,7 @@ def run():
     waitForMerges=False,
     waitForCommit=False,
     grouping=False,
-    verbose=False,
+    verbose=True,
     mergePolicy="TieredMergePolicy",
     useCMS=True,
   )
@@ -610,7 +634,7 @@ def run():
     waitForMerges=False,
     waitForCommit=False,
     grouping=False,
-    verbose=True,  # TODO: turn off again once we validate if there is HNSW concurrency bug https://github.com/mikemccand/luceneutil/pull/507#discussion_r3045850830
+    verbose=True,  # also needed for segment traces (see makeSegmentTrace)
     mergePolicy="TieredMergePolicy",
     useCMS=True,
     vectorFile=constants.VECTORS_DOCS_FILE,
@@ -632,7 +656,7 @@ def run():
     waitForMerges=False,
     waitForCommit=False,
     grouping=False,
-    verbose=False,
+    verbose=True,
     mergePolicy="TieredMergePolicy",
     useCMS=True,
     vectorFile=constants.VECTORS_DOCS_FILE,
@@ -655,7 +679,7 @@ def run():
     waitForMerges=True,
     waitForCommit=True,
     grouping=False,
-    verbose=False,
+    verbose=True,
     mergePolicy="TieredMergePolicy",
     useCMS=True,
     addDVFields=True,
@@ -675,7 +699,7 @@ def run():
     waitForMerges=False,
     waitForCommit=False,
     grouping=False,
-    verbose=False,
+    verbose=True,
     mergePolicy="TieredMergePolicy",
     useCMS=True,
   )
@@ -691,6 +715,7 @@ def run():
     directory=DIR_IMPL,
     idFieldPostingsFormat="Lucene104",
     mergePolicy="LogDocMergePolicy",
+    verbose=True,
     facets=(
       ("taxonomy:Date", "Date"),
       ("taxonomy:Month", "Month"),
@@ -912,6 +937,16 @@ def run():
   timestampLogDir = f"{constants.NIGHTLY_REPORTS_DIR}/{timeStamp}"
   os.mkdir(timestampLogDir)
   os.chdir(timestampLogDir)
+  # publish segment traces
+  os.mkdir(f"{timestampLogDir}/segments")
+  for traceFile in glob.glob(f"{runLogDir}/*.segments.html"):
+    shutil.copy(traceFile, f"{timestampLogDir}/segments")
+  with open(f"{timestampLogDir}/segments/index.html", "w") as segOut:
+    segOut.write("<h2>Segment traces (flush/merge timelines)</h2>\n")
+    for traceFile in sorted(glob.glob(f"{timestampLogDir}/segments/*.segments.html")):
+      traceName = os.path.basename(traceFile)
+      segOut.write(f'<a href="{traceName}">{traceName[: -len(".segments.html")]}</a><br>\n')
+
   with open("index.html", "w") as indexOut:
     indexOut.write("<h2>vmstat charts for indexing tasks</h2>\n")
     for vmstatLogFileName in glob.glob(f"{runLogDir}/*.vmstat.log"):
@@ -960,6 +995,11 @@ def run():
     w("Java command-line: %s<br>" % htmlEscape(constants.JAVA_COMMAND))
     w("Index: %s<br>" % fixedIndexAtClose)
     w(f'See the <a href="{timeStamp}/index.html">perty vmstat charts</a>\n')
+    traces = sorted(glob.glob(f"{timestampLogDir}/segments/*.segments.html"))
+    if traces:
+      w("<br>Segment traces (flush/merge timelines): ")
+      w(" &middot; ".join(f'<a href="{timeStamp}/segments/{os.path.basename(t)}">{os.path.basename(t)[:-len(".segments.html")]}</a>' for t in traces))
+      w("\n")
     w("<br><br><b>Search perf vs day before</b>\n")
     w("".join(output))
     w("<br><br>")
@@ -1149,7 +1189,7 @@ def run():
 
     os.chdir(runLogDir)
     # tar/bz2 log files, but not results files from separate benchmarks (e.g. stored fields):
-    runCommand("tar cjf logs.tar.bz2 --exclude=*.pk *")
+    runCommand("tar cjf logs.tar.bz2 --exclude=*.pk --exclude=*.segments.html *")
     for f in os.listdir(runLogDir):
       if f != "logs.tar.bz2" and not f.endswith(".pk"):
         os.remove(f)
@@ -1712,6 +1752,8 @@ def writeIndexHTML(searchChartData, days, timeStampString):
   w('<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="indexing.html#GCTimes">Indexing JIT/GC times</a>')
   w('<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="indexing.html#FixedIndexTime">GB/hour for fixed index</a>')
   w('<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="indexing.html#FixedIndexSize">Index disk usage</a>')
+  if days:
+    w(f'<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="{days[-1]}/segments/">Segment traces (flush/merge timelines) from last night\'s indexing runs</a>')
 
   w("<br><br><b>BooleanQuery:</b>")
   writeOneLine(w, done, "AndHighHigh", "+high-freq +high-freq")

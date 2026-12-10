@@ -745,7 +745,13 @@ def main():
             pass
 
           by_segment_name[segment_name] = segment
-          assert thread_name not in by_thread_name, f"thread {thread_name} was already/still in by_thread_name?"
+          prev_segment = by_thread_name.get(thread_name)
+          if prev_segment is not None:
+            # with SerialMergeScheduler (or any scheduler that runs merges on the calling thread), an indexing
+            # thread may have run a merge to completion before this flush -- that's fine, but anything else is a bug:
+            assert type(prev_segment.source) is tuple and prev_segment.source[0] == "merge" and prev_segment.publish_timestamp is not None, (
+              f"thread {thread_name} was already/still in by_thread_name? {prev_segment.name=} {prev_segment.source=} {line_number=}"
+            )
 
           by_thread_name[thread_name] = segment
 

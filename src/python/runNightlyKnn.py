@@ -16,11 +16,11 @@ import knnPerfTest
 # twist and shout!
 knnPerfTest.NOISY = True
 
-PERF_EXE = shutil.which("perf")
+PERF_EXE = benchUtil.PERF_EXE
 PERF_STATS = constants.PERF_STATS
 
 if PERF_EXE is None:
-  print("WARNING: no perf executable; will not collect aggregate CPU profiling data")
+  print("WARNING: no usable perf executable; will not collect aggregate CPU profiling data")
 else:
   print(f"NOTE: perf executable is {PERF_EXE}; will collect aggregate CPU profiling data")
 
@@ -221,7 +221,7 @@ CHANGES = [
 
 def use_smoke_test_settings(lucene_checkout, num_vectors):
   """Switches to a tiny run, just to test that everything here still works; see nightlyBench.py -debug."""
-  global REAL, LUCENE_CHECKOUT, INDEX_VECTORS_FILE, SEARCH_VECTORS_FILE, VECTORS_DIM, INDEX_NUM_VECTORS, PERF_EXE
+  global REAL, LUCENE_CHECKOUT, INDEX_VECTORS_FILE, SEARCH_VECTORS_FILE, VECTORS_DIM, INDEX_NUM_VECTORS
 
   # uncommitted changes are fine
   REAL = False
@@ -230,8 +230,6 @@ def use_smoke_test_settings(lucene_checkout, num_vectors):
   SEARCH_VECTORS_FILE = constants.VECTORS_QUERY_FILE
   VECTORS_DIM = constants.VECTORS_DIMENSIONS
   INDEX_NUM_VECTORS = num_vectors
-  # many machines (e.g. github's runners) do not let us read the CPU's counters
-  PERF_EXE = None
 
 
 def get_git_revision(git_clone_path):

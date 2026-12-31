@@ -99,6 +99,12 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --disable-pip-version-check --no-input -r luceneutil/requirements.txt
 
+      # for the segment traces and vmstat charts
+      - name: Install graphviz and gnuplot
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends graphviz gnuplot-nox
+
       - name: Smoke test
         run: |
           source .venv/bin/activate

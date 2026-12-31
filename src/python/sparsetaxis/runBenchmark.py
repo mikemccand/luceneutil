@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 # TODO
 #  - nightly
@@ -22,8 +23,8 @@ import urllib.request
 
 luceneUtilPythonPath = os.path.split(os.path.abspath(__file__))[0]
 
-sys.path.insert(0, os.path.dirname(luceneUtilPythonPath))
-import lucene_version  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lucene_version
 
 # JAVA_CMD = 'java -server -Xbatch -Xmx2g -Xms2g -XX:-TieredCompilation -XX:+HeapDumpOnOutOfMemoryError'
 JAVA_CMD = "java -server -Xmx2g -Xms2g -XX:+UseParallelGC -XX:+HeapDumpOnOutOfMemoryError"

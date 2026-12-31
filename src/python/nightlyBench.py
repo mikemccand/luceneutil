@@ -24,6 +24,7 @@ import random
 import re
 import shutil
 import smtplib
+import socket
 import subprocess
 import sys
 import tarfile
@@ -57,6 +58,17 @@ This script runs certain benchmarks, once per day, and generates graphs so we ca
   * Index all of wikipedia ~ 1 KB docs, flushing by specific doc count to get 5 segs per level
 
   * Run search test
+
+Command line:
+
+  -run     run the benchmarks; without this we only re-generate the charts from past runs
+
+  -debug   smoke test: run everything on far fewer documents, against ../trunk instead of ../trunk.nightly, writing to
+           logs.debug and reports.debug instead of the real logs and charts; see smokeTest.py, which CI runs
+
+  -reset   regold: accept changed search results instead of failing
+
+  -strict  exit non-zero if any benchmark failed, even one we can skip (see run_skippable_benchmark).  -debug implies this
 """
 
 # TODO
@@ -113,6 +125,12 @@ JVM_COUNT = 20
 if DEBUG:
   NRT_RUN_TIME //= 90
   JVM_COUNT = 3
+
+# how many vectors the KNN benchmark indexes with -debug
+DEBUG_KNN_NUM_VECTORS = 5000
+
+# benchmarks that failed, but that we could skip to still run the others
+failed_benchmarks = []
 
 reBytesIndexed = re.compile("^Indexer: net bytes indexed (.*)$", re.MULTILINE)  # noqa: RUF039
 reIndexingTime = re.compile(r"^Indexer: finished \((.*) msec\)", re.MULTILINE)
@@ -424,8 +442,34 @@ def validate_nightly_task_count(tasks_file, max_count):
       raise RuntimeError(f"nightly tasks file {tasks_file} must have at most {max_count} tasks in each category, but saw {len(tasks)}:\n  {tasks_str}")
 
 
-def run_print_log(cmd, desc, logDir, logFileName, do_print=True):
-  p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+def run_skippable_benchmark(desc, benchmark):
+  """Runs one benchmark that none of the others depend on.  If it fails we report it at the end (see failed_benchmarks), but
+  still run all the others: one broken benchmark must not cost us a night of data for everything.
+  """
+  # these compile and run relative to our own clone
+  os.chdir(constants.BENCH_BASE_DIR)
+  message(f"now run {desc} benchmark")
+  try:
+    benchmark()
+  except Exception:  # noqa: BLE001
+    message(f"WARNING: {desc} benchmark FAILED; will continue with the other benchmarks")
+    traceback.print_exc()
+    failed_benchmarks.append(desc)
+  else:
+    message(f"done run {desc} benchmark")
+  finally:
+    os.chdir(f"{constants.BASE_DIR}/{NIGHTLY_DIR}")
+
+
+def run_print_log(cmd, desc, logDir, logFileName, do_print=True, required=False):
+  """Runs one command and saves its output.  Unless required=True this is just telemetry, which not every machine has, so
+  its failure is only logged.
+  """
+  p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+  if p.returncode != 0:
+    if required:
+      raise RuntimeError(f"{desc}: {cmd} failed with exit code {p.returncode}: {p.stdout}")
+    print(f'WARNING: {desc}: "{cmd}" failed with exit code {p.returncode}; continuing')
   s = p.stdout.strip()
   fullLogFileName = f"{logDir}/{logFileName}"
   with open(fullLogFileName, "w") as f:  # noqa: FURB103
@@ -449,9 +493,12 @@ def run():
 
   if DEBUG:
     # Must re-direct all logs/results/reports so we don't overwrite the "production" run's logs:
-    constants.LOGS_DIR = "/l/trunk/lucene/benchmark"
     constants.NIGHTLY_LOG_DIR = f"{constants.BASE_DIR}/logs.debug"
+    # the real nightly also uses a single directory for both of these
+    constants.LOGS_DIR = constants.NIGHTLY_LOG_DIR
     constants.NIGHTLY_REPORTS_DIR = f"{constants.BASE_DIR}/reports.debug"
+    os.makedirs(constants.NIGHTLY_LOG_DIR, exist_ok=True)
+    os.makedirs(constants.NIGHTLY_REPORTS_DIR, exist_ok=True)
     MEDIUM_INDEX_NUM_DOCS //= 100
     BIG_INDEX_NUM_DOCS //= 100
 
@@ -508,12 +555,12 @@ def run():
 
   os.chdir("%s/%s" % (constants.BASE_DIR, NIGHTLY_DIR))
 
-  javaVersion = run_print_log("%s -version 2>&1" % constants.JAVA_COMMAND, "Java version", runLogDir, "java_version.txt")
+  javaVersion = run_print_log("%s -version 2>&1" % constants.JAVA_COMMAND, "Java version", runLogDir, "java_version.txt", required=True)
   print("%s" % javaVersion)
 
-  javaFullVersion = run_print_log("%s -fullversion 2>&1" % constants.JAVA_COMMAND, "Java full version", runLogDir, "java_full_version.txt")
+  javaFullVersion = run_print_log("%s -fullversion 2>&1" % constants.JAVA_COMMAND, "Java full version", runLogDir, "java_full_version.txt", required=True)
 
-  run_print_log(f"{constants.JAVA_COMMAND} -XX:+PrintFlagsFinal -version", "Java version & all flags", runLogDir, "java_final_flags.txt")
+  run_print_log(f"{constants.JAVA_COMMAND} -XX:+PrintFlagsFinal -version", "Java version & all flags", runLogDir, "java_final_flags.txt", required=True)
 
   kernel_version = run_print_log("uname -a 2>&1", "Linux kernel version", runLogDir, "uname.txt")
 
@@ -571,7 +618,9 @@ def run():
         print("No commit message asking for regold of results files")
 
     os.chdir("%s/%s" % (constants.BASE_DIR, NIGHTLY_DIR))
-    runCommand("%s clean -xfd" % constants.GIT_EXE)
+    if not DEBUG:
+      # never do this to the developer's own trunk checkout: it deletes all files not yet added to git
+      runCommand("%s clean -xfd" % constants.GIT_EXE)
 
   if not DEBUG and not DO_RESET:
     print("will NOT regold results files but rather compare to last good result files")
@@ -584,7 +633,8 @@ def run():
   else:
     print("transparent_hugepages: %s" % s)
 
-  runCommand("%s --stacktrace clean > %s/clean-lucene.log 2>&1" % (constants.GRADLE_EXE, runLogDir))
+  if not DEBUG:
+    runCommand("%s --stacktrace clean > %s/clean-lucene.log 2>&1" % (constants.GRADLE_EXE, runLogDir))
   runCommand("%s jar > %s/jar-lucene.log 2>&1" % (constants.GRADLE_EXE, runLogDir))
 
   verifyScores = True
@@ -599,7 +649,7 @@ def run():
     taskRepeatCount=TASK_REPEAT_COUNT,
     taskCountPerCat=COUNTS_PER_CAT,
     verifyCounts=False,  # only verify top hits, not counts
-    jvmCount=20,
+    jvmCount=JVM_COUNT,
   )
 
   mediumSource = competition.Data("wikimedium", constants.NIGHTLY_MEDIUM_LINE_FILE, MEDIUM_INDEX_NUM_DOCS, constants.WIKI_MEDIUM_TASKS_FILE)
@@ -759,53 +809,40 @@ def run():
   if REAL:
     r.compile(c)
 
-  if not ONLY_TASKS and not DEBUG and not DO_RESET:
-    # stored fields benchy
-    os.chdir(constants.BENCH_BASE_DIR)
-    try:
-      message("now run stored fields benchmark")
-      if not REAL or DEBUG:
-        doc_limit = 100000
-      else:
-        # do all docs in the file
-        doc_limit = -1
+  if not ONLY_TASKS and not DO_RESET:
+
+    def run_stored_fields():
+      # -1 means do all docs in the file
+      doc_limit = -1 if REAL and not DEBUG else 100000
       runStoredFieldsBenchmark.run_benchmark(
         f"{constants.BASE_DIR}/{NIGHTLY_DIR}", constants.GEONAMES_LINE_FILE_DOCS, f"{constants.INDEX_DIR_BASE}/geonames-stored-fields-nightly", runLogDir, doc_limit
       )
-      message("done run stored fields benchmark")
-    finally:
-      os.chdir("%s/%s" % (constants.BASE_DIR, NIGHTLY_DIR))
 
-    # high cardinality facets
-    os.chdir(constants.BENCH_BASE_DIR)
-    try:
-      message("now run NAD facets benchmark")
-      if not REAL or DEBUG:
-        doc_limit = 100000
-        num_iters = 2
-      else:
+    def run_nad_facets():
+      # high cardinality facets
+      if REAL and not DEBUG:
         doc_limit = -1
         num_iters = 30
+      else:
+        doc_limit = 100000
+        num_iters = 2
       index_dir_name = f"{constants.INDEX_DIR_BASE}/nad-facets-nightly"
       runFacetsBenchmark.run_benchmark(f"{constants.BASE_DIR}/{NIGHTLY_DIR}", index_dir_name, f"{constants.BASE_DIR}/data", runLogDir, doc_limit, num_iters)
-      message("done run NAD facets benchmark")
       shutil.rmtree(index_dir_name)
-    finally:
-      os.chdir("%s/%s" % (constants.BASE_DIR, NIGHTLY_DIR))
 
-    # KNN
-    os.chdir(constants.BENCH_BASE_DIR)
-    try:
-      message("now run KNN benchmark")
-      runNightlyKnn.run(runLogDir)
+    def run_knn():
+      if DEBUG:
+        runNightlyKnn.use_smoke_test_settings(f"{constants.BASE_DIR}/{NIGHTLY_DIR}", DEBUG_KNN_NUM_VECTORS)
+        runNightlyKnn.run(runLogDir)
+        runNightlyKnn.write_graph(constants.NIGHTLY_REPORTS_DIR)
+      else:
+        runNightlyKnn.run(runLogDir)
+        message("now generate KNN nightly charts")
+        runNightlyKnn.write_graph()
 
-      message("now generate KNN nightly charts")
-      runNightlyKnn.write_graph()
-    except:
-      print("Nightly KNN benchy failed; ignoring:")
-      traceback.print_exc()
-    finally:
-      os.chdir("%s/%s" % (constants.BASE_DIR, NIGHTLY_DIR))
+    run_skippable_benchmark("stored fields", run_stored_fields)
+    run_skippable_benchmark("NAD facets", run_nad_facets)
+    run_skippable_benchmark("KNN", run_knn)
 
   if not ONLY_TASKS:
     # 1: test indexing speed: small (~ 1KB) sized docs, flush-by-ram
@@ -946,9 +983,14 @@ def run():
       traceName = os.path.basename(traceFile)
       segOut.write(f'<a href="{traceName}">{traceName[: -len(".segments.html")]}</a><br>\n')
 
+  # where this lives depends on the Linux distribution and gnuplot version
+  gnuplotJS = max(glob.glob("/usr/share/gnuplot/**/gnuplot_svg.js", recursive=True), default=None)
+  if gnuplotJS is None:
+    print("WARNING: no gnuplot; will not generate vmstat charts")
+
   with open("index.html", "w") as indexOut:
     indexOut.write("<h2>vmstat charts for indexing tasks</h2>\n")
-    for vmstatLogFileName in glob.glob(f"{runLogDir}/*.vmstat.log"):
+    for vmstatLogFileName in glob.glob(f"{runLogDir}/*.vmstat.log") if gnuplotJS is not None else ():
       prefix = os.path.split(vmstatLogFileName)[1][:-11]
       indexOut.write(f"<a href={prefix}>{prefix}</a><br>\n")
       # a new sub-directory per run since each vmstat generates a bunch of pretties
@@ -956,7 +998,7 @@ def run():
       os.mkdir(subDirName)
       print(f"  {subDirName}")
       # TODO: optimize to single shared copy!
-      shutil.copy("/usr/share/gnuplot/6.0/js/gnuplot_svg.js", subDirName)
+      shutil.copy(gnuplotJS, subDirName)
       shutil.copy(f"{constants.BENCH_BASE_DIR}/src/vmstat/index.html.template", f"{subDirName}/index.html")
       subprocess.check_call(f"gnuplot -c {constants.BENCH_BASE_DIR}/src/vmstat/vmstat.gpi {vmstatLogFileName} {prefix}", shell=True)
 
@@ -1732,7 +1774,7 @@ def writeIndexHTML(searchChartData, days, timeStampString):
   w('<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="indexing.html#FixedIndexTime">GB/hour for fixed index</a>')
   w('<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="indexing.html#FixedIndexSize">Index disk usage</a>')
   if days:
-    w(f'<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="{days[-1]}/segments/">Segment traces (flush/merge timelines) from last night\'s indexing runs</a>')
+    w(f'<br>&nbsp;&nbsp;&nbsp;&nbsp;<a href="{days[-1]:%Y.%m.%d.%H.%M.%S}/segments/">Segment traces (flush/merge timelines) from last night\'s indexing runs</a>')
 
   w("<br><br><b>BooleanQuery:</b>")
   writeOneLine(w, done, "AndHighHigh", "+high-freq +high-freq")
@@ -2367,6 +2409,7 @@ def sendEmail(toEmailAddr, subject, messageText):
     msg += "To: %s\r\n" % toEmailAddr
     msg += "Subject: %s\r\n" % subject
     msg += "\r\n"
+    msg += messageText.replace("\n", "\r\n")
     smtp.sendmail("mail@mikemccandless.com", toEmailAddr.split(","), msg)
     smtp.quit()
   else:
@@ -2377,21 +2420,44 @@ def sendEmail(toEmailAddr, subject, messageText):
     msg["From"] = "mail@mikemccandless.com"
     msg["To"] = toEmailAddr
     msg["Subject"] = subject
-    p = Popen(["/usr/sbin/sendmail", "-t"], stdin=PIPE)
+    p = Popen(["/usr/sbin/sendmail", "-t"], stdin=PIPE, text=True)
     p.communicate(msg.as_string())
 
 
-if __name__ == "__main__":
+def send_failure_email(message_text):
+  """Emails that the nightly failed.  This must never raise: that would hide why the nightly failed."""
+  try:
+    sendEmail("mail@mikemccandless.com", f"Nightly Lucene bench FAILED ({socket.gethostname()})", message_text)
+  except Exception as e:  # noqa: BLE001
+    print(f"WARNING: could not send failure email: {e!r}")
+
+
+def main():
+  """Returns the process exit code."""
   try:
     if "-run" in sys.argv:
       run()
     makeGraphs()
-  except:
+  except Exception:  # noqa: BLE001
     traceback.print_exc()
     if not DEBUG and REAL:
-      import socket
+      send_failure_email(traceback.format_exc())
+    print("\nNIGHTLY BENCHMARKS FAILED")
+    return 1
 
-      sendEmail("mail@mikemccandless.com", "Nightly Lucene bench FAILED (%s)" % socket.gethostname(), "")
+  if len(failed_benchmarks) > 0:
+    summary = f"NIGHTLY BENCHMARKS FINISHED, but these failed: {', '.join(failed_benchmarks)}"
+    print(f"\n{summary}")
+    if not DEBUG and REAL:
+      send_failure_email(summary)
+    if DEBUG or "-strict" in sys.argv:
+      return 1
+
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())
 
 # scp -rp /lucene/reports.nightly mike@10.17.4.9:/usr/local/apache2/htdocs
 

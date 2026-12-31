@@ -25,5 +25,7 @@ echo
 echo "Now git add/commit nightly log file (all.log)"
 cd /l/lucenenightly
 git add -u .
+# which benchmarks passed and failed last night:
+git add docs/nightly_status.json || true
 git commit -m "$(date): auto commit nightly benchy log file"
 git push

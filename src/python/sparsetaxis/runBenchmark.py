@@ -4,6 +4,7 @@ import pickle
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -20,6 +21,9 @@ import urllib.request
 # sudo chmod a+rwX /mnt/ramdisk/
 
 luceneUtilPythonPath = os.path.split(os.path.abspath(__file__))[0]
+
+sys.path.insert(0, os.path.dirname(luceneUtilPythonPath))
+import lucene_version  # noqa: E402
 
 # JAVA_CMD = 'java -server -Xbatch -Xmx2g -Xms2g -XX:-TieredCompilation -XX:+HeapDumpOnOutOfMemoryError'
 JAVA_CMD = "java -server -Xmx2g -Xms2g -XX:+UseParallelGC -XX:+HeapDumpOnOutOfMemoryError"
@@ -196,11 +200,10 @@ def main():
 
   print("\nCompile java benchmark sources...")
 
-  classPath = "%s/lucene/core/build/libs/lucene-core-11.0.0-SNAPSHOT.jar:%s/lucene/analysis/common/build/libs/lucene-analysis-common-11.0.0-SNAPSHOT.jar:%s/../../main" % (
-    args.luceneMain,
-    args.luceneMain,
-    luceneUtilPythonPath,
-  )
+  # the jar for the version this checkout builds now, never one left behind by an older version
+  luceneCoreJar = lucene_version.get_module_jar(args.luceneMain, "core")
+  print("Lucene core jar: %s" % luceneCoreJar)
+  classPath = "%s:%s/../../main" % (luceneCoreJar, luceneUtilPythonPath)
 
   run(
     "javac -cp %s %s/../../main/perf/SearchTaxis.java %s/../../main/perf/IndexTaxis.java %s/../../main/perf/DiskUsage.java"

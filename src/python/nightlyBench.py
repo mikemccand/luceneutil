@@ -29,7 +29,6 @@ import sys
 import tarfile
 import time
 import traceback
-import urllib.request
 
 # local imports:
 import benchUtil
@@ -38,6 +37,7 @@ import competition
 import constants
 import fillNightlyFixedIndexTime
 import fillNightlyTotalIndexSizes
+import githubPRCounts
 import ps_head
 import runFacetsBenchmark
 import runNightlyKnn
@@ -118,8 +118,6 @@ reBytesIndexed = re.compile("^Indexer: net bytes indexed (.*)$", re.MULTILINE)  
 reIndexingTime = re.compile(r"^Indexer: finished \((.*) msec\)", re.MULTILINE)
 reSVNRev = re.compile(r"revision (.*?)\.")
 reIndexAtClose = re.compile("Indexer: at close: (.*?)$", re.MULTILINE)  # noqa: RUF039
-reGitHubPROpen = re.compile(r"\s([0-9,]+) Open")
-reGitHubPRClosed = re.compile(r"\s([0-9,]+) Closed")
 
 # luceneutil#205: we accumulate the raw CSV values for every chart here, and write JSON in the end:
 all_graph_data = {}
@@ -443,7 +441,7 @@ def run_print_log(cmd, desc, logDir, logFileName, do_print=True):
 
 
 def run():
-  openPRCount, closedPRCount = countGitHubPullRequests()
+  openPRCount, closedPRCount = githubPRCounts.count_open_and_closed()
 
   MEDIUM_INDEX_NUM_DOCS = constants.NIGHTLY_MEDIUM_INDEX_NUM_DOCS
   BIG_INDEX_NUM_DOCS = constants.NIGHTLY_BIG_INDEX_NUM_DOCS
@@ -1211,27 +1209,6 @@ def run():
   message(f"done: total time {now() - start}")
 
 
-def countGitHubPullRequests():
-  with urllib.request.urlopen("https://github.com/apache/lucene/pulls") as response:
-    html = response.read().decode("utf-8")
-
-    m = reGitHubPROpen.search(html)
-    if m is not None:
-      openCount = int(m.group(1).replace(",", ""))
-    else:
-      openCount = None
-
-    m = reGitHubPRClosed.search(html)
-    if m is not None:
-      closedCount = int(m.group(1).replace(",", ""))
-    else:
-      closedCount = None
-
-    print(f"GitHub pull request counts: {openCount} open, {closedCount} closed")
-
-    return openCount, closedCount
-
-
 def findLastSuccessfulGitHashes():
   # lazy -- we really just need the most recent one:
   logFiles = sorted(os.listdir(constants.NIGHTLY_REPORTS_DIR), reverse=True)
@@ -1426,7 +1403,8 @@ def makeGraphs():
           s += "%.4f" % v
       gcSearchTimesChartData.append(s)
 
-      if openGitHubPRCount is not None:
+      openGitHubPRCount, closedGitHubPRCount = githubPRCounts.correct(timeStampString[:10], openGitHubPRCount, closedGitHubPRCount)
+      if openGitHubPRCount is not None and closedGitHubPRCount is not None:
         gitHubPRChartData.append(f"{timeStampString},{openGitHubPRCount},{closedGitHubPRCount}")
 
       medIndexChartData.append("%s,%.1f" % (timeStampString, (medBytesIndexed / (1024 * 1024 * 1024.0)) / (medIndexTimeSec / 3600.0)))

@@ -996,7 +996,7 @@ def run():
     traces = sorted(glob.glob(f"{timestampLogDir}/segments/*.segments.html"))
     if traces:
       w("<br>Segment traces (flush/merge timelines): ")
-      w(" &middot; ".join(f'<a href="{timeStamp}/segments/{os.path.basename(t)}">{os.path.basename(t)[:-len(".segments.html")]}</a>' for t in traces))
+      w(" &middot; ".join(f'<a href="{timeStamp}/segments/{os.path.basename(t)}">{os.path.basename(t)[: -len(".segments.html")]}</a>' for t in traces))
       w("\n")
     w("<br><br><b>Search perf vs day before</b>\n")
     w("".join(output))

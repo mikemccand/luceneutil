@@ -300,7 +300,8 @@ def buildIndex(r, runLogDir, desc, index, logFile):
 
 def makeSegmentTrace(runLogDir, infoStreamLogFile, name):
   """Parses the IndexWriter infoStream in the log into <name>.segments.pk, then renders <name>.segments.html,
-  both under runLogDir.  Never fails the nightly run: the parser is regex based."""
+  both under runLogDir.  Never fails the nightly run: the parser is regex based.
+  """
   pkFile = f"{runLogDir}/{name}.segments.pk"
   htmlFile = f"{runLogDir}/{name}.segments.html"
   try:
@@ -311,7 +312,7 @@ def makeSegmentTrace(runLogDir, infoStreamLogFile, name):
     subprocess.check_call([sys.executable, f"{pyDir}/infostream_to_segments.py", infoStreamLogFile, pkFile])
     subprocess.check_call([sys.executable, f"{pyDir}/segments_to_html.py", pkFile, htmlFile])
     print(f"segment trace for {name}: {htmlFile}")
-  except Exception:
+  except Exception:  # noqa: BLE001
     print(f"WARNING: failed to create segment trace for {name}; continuing")
     traceback.print_exc()
 

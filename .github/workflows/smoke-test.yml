@@ -1,0 +1,128 @@
+name: Nightly benchmarks smoke test
+
+# runs all of the nightly benchmarks on a tiny synthetic corpus, against Lucene's main, to catch in minutes what would
+# otherwise fail (or silently drop charts from) the 27 hour nightly run.  see src/python/smokeTest.py
+
+on:
+  # explicitly requested via UI
+  workflow_dispatch:
+    inputs:
+      lucene_ref:
+        description: 'Lucene branch, tag or commit to test against'
+        default: 'main'
+  pull_request:
+    branches:
+      - '*'
+  push:
+    branches:
+      - 'main'
+  # catch Lucene changes: Lucene cannot trigger us, so look every hour, and only test if its main has changed
+  schedule:
+    - cron: '23 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-test-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # finds out which Lucene commit to test, and whether we already did
+  lucene-revision:
+    # do not run the schedule in forks
+    if: github.event_name != 'schedule' || github.repository == 'mikemccand/luceneutil'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+      already-tested: ${{ steps.tested.outputs.cache-hit }}
+    steps:
+      - name: Find Lucene revision
+        id: find
+        env:
+          LUCENE_REF: ${{ inputs.lucene_ref || 'main' }}
+        run: |
+          # full ref names, since plain "main" also matches a branch named "something/main"
+          sha=$(git ls-remote https://github.com/apache/lucene "refs/heads/$LUCENE_REF" "refs/tags/$LUCENE_REF" | head -1 | cut -f1)
+          # not a branch nor tag, so it must be a commit
+          echo "sha=${sha:-$LUCENE_REF}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Did we already test it?
+        id: tested
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: smoke-tested
+          key: smoke-tested-${{ steps.find.outputs.sha }}-${{ github.sha }}
+          lookup-only: true
+
+  smoke-test:
+    needs: lucene-revision
+    if: needs.lucene-revision.outputs.already-tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: luceneutil
+
+      - name: Check out Lucene
+        uses: actions/checkout@v4
+        with:
+          repository: apache/lucene
+          ref: ${{ needs.lucene-revision.outputs.sha }}
+          path: trunk
+
+      # same version as the nightly benchmarks
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '26'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Cache gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('trunk/gradle/libs.versions.toml', 'trunk/gradle/wrapper/gradle-wrapper.properties', 'luceneutil/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Install python packages
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check --no-input -r luceneutil/requirements.txt
+
+      - name: Smoke test
+        run: |
+          source .venv/bin/activate
+          cd luceneutil
+          python3 -u src/python/smokeTest.py
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-logs
+          path: |
+            logs.debug
+            luceneutil/tests/smoke_test_expected.json
+            !**/*.jfr
+          retention-days: 14
+
+      # also if it failed, so that one Lucene commit does not fail again every hour
+      - name: Remember that we tested this
+        if: always() && github.event_name == 'schedule'
+        run: mkdir -p smoke-tested && date > smoke-tested/date
+      - name: Save that we tested this
+        if: always() && github.event_name == 'schedule'
+        uses: actions/cache/save@v4
+        with:
+          path: smoke-tested
+          key: smoke-tested-${{ needs.lucene-revision.outputs.sha }}-${{ github.sha }}

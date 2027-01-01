@@ -118,9 +118,18 @@ jobs:
           name: smoke-test-logs
           path: |
             logs.debug
-            luceneutil/tests/smoke_test_expected.json
             !**/*.jfr
           retention-days: 14
+
+      # smokeTest.py writes these only if search results or index statistics changed, and prints how to use them
+      - name: Upload new expected results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-regold
+          path: smoke-regold
+          if-no-files-found: ignore
+          retention-days: 90
 
       # also if it failed, so that one Lucene commit does not fail again every hour
       - name: Remember that we tested this

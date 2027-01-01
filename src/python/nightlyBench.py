@@ -30,6 +30,7 @@ import sys
 import tarfile
 import time
 import traceback
+from pathlib import Path
 
 # local imports:
 import benchUtil
@@ -128,6 +129,9 @@ if DEBUG:
 
 # how many vectors the KNN benchmark indexes with -debug
 DEBUG_KNN_NUM_VECTORS = 5000
+
+# gnuplot needs at least this many points to draw a smooth line
+MIN_VMSTAT_SAMPLES = 3
 
 # benchmarks that failed, but that we could skip to still run the others
 failed_benchmarks = []
@@ -459,6 +463,11 @@ def run_skippable_benchmark(desc, benchmark):
     message(f"done run {desc} benchmark")
   finally:
     os.chdir(f"{constants.BASE_DIR}/{NIGHTLY_DIR}")
+
+
+def count_vmstat_samples(vmstat_log):
+  """Returns how many different seconds vmstat (run with --timestamp) has a sample for."""
+  return len(set(re.findall(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$", vmstat_log, re.MULTILINE)))
 
 
 def run_print_log(cmd, desc, logDir, logFileName, do_print=True, required=False):
@@ -992,6 +1001,11 @@ def run():
     indexOut.write("<h2>vmstat charts for indexing tasks</h2>\n")
     for vmstatLogFileName in glob.glob(f"{runLogDir}/*.vmstat.log") if gnuplotJS is not None else ():
       prefix = os.path.split(vmstatLogFileName)[1][:-11]
+      num_samples = count_vmstat_samples(Path(vmstatLogFileName).read_text(encoding="utf-8"))
+      if num_samples < MIN_VMSTAT_SAMPLES:
+        # the tiny -debug indices can take just a second or two
+        print(f"  skip {prefix}: only {num_samples} vmstat samples")
+        continue
       indexOut.write(f"<a href={prefix}>{prefix}</a><br>\n")
       # a new sub-directory per run since each vmstat generates a bunch of pretties
       subDirName = f"{timestampLogDir}/{prefix}"
@@ -1000,7 +1014,9 @@ def run():
       # TODO: optimize to single shared copy!
       shutil.copy(gnuplotJS, subDirName)
       shutil.copy(f"{constants.BENCH_BASE_DIR}/src/vmstat/index.html.template", f"{subDirName}/index.html")
-      subprocess.check_call(f"gnuplot -c {constants.BENCH_BASE_DIR}/src/vmstat/vmstat.gpi {vmstatLogFileName} {prefix}", shell=True)
+      if subprocess.call(f"gnuplot -c {constants.BENCH_BASE_DIR}/src/vmstat/vmstat.gpi {vmstatLogFileName} {prefix}", shell=True) != 0:
+        # just telemetry: report it at the end, but do not lose all of this run's results over it
+        failed_benchmarks.append(f"vmstat charts for {prefix}")
 
   with open("%s/%s.html" % (constants.NIGHTLY_REPORTS_DIR, timeStamp), "w") as f:
     timeStamp2 = "%s %02d/%02d/%04d" % (start.strftime("%a"), start.month, start.day, start.year)

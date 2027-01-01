@@ -38,13 +38,29 @@ import IndexChart
 import ps_head
 import QPSChart
 
-PERF_EXE = which("perf")
 PERF_STATS = constants.PERF_STATS
 
 logger = logging.getLogger(__name__)
 
+
+def find_perf():
+  """Returns path to a perf that can read the CPU's counters, else None.  Many machines (e.g. github's runners) have perf installed
+  but do not let us use it, and then every benchmark we run under perf would fail.
+  """
+  perf_exe = which("perf")
+  if perf_exe is None:
+    return None
+  result = subprocess.run([perf_exe, "stat", "-e", ",".join(PERF_STATS), "true"], check=False, capture_output=True, text=True)
+  if result.returncode != 0:
+    logger.warning("%s does not work here: %s", perf_exe, result.stderr.strip())
+    return None
+  return perf_exe
+
+
+PERF_EXE = find_perf()
+
 if PERF_EXE is None:
-  logger.warning("no perf executable; will not collect aggregate CPU profiling data")
+  logger.warning("no usable perf executable; will not collect aggregate CPU profiling data")
 else:
   logger.info("perf executable is %s; will collect aggregate CPU profiling data", PERF_EXE)
 

@@ -24,8 +24,20 @@ def highDimDataSets = [
 
 def luceneDir = (String) findProperty("external.lucene.repo")
 // def luceneDir = "/l/trunk/lucene"
-def luceneVersion = (String) findProperty("lucene.version")
-// def luceneVersion = "11.0.0"
+
+// ask the Lucene checkout which version it builds: hard-coding this kept KNN out of the nightly charts from
+// Oct 31 to Dec 9 2026, after Lucene's main became 12.0.0.  the lucene.version property is only used if the
+// checkout does not say
+static String readLuceneVersion(File buildOptions) {
+    if (buildOptions.exists() == false) {
+        return null
+    }
+    def options = new Properties()
+    buildOptions.withInputStream { options.load(it) }
+    return options.getProperty("version.base")
+}
+
+def luceneVersion = (luceneDir == null ? null : readLuceneVersion(file("$luceneDir/build-options.properties"))) ?: (String) findProperty("lucene.version")
 def luceneFT = fileTree(dir: luceneDir, include: "**/*$luceneVersion-SNAPSHOT.jar")
 
 task compileKnn (type: JavaCompile) {
@@ -38,7 +50,8 @@ task compileKnn (type: JavaCompile) {
     source = [srcDir]
     include "knn/KnnGraphTester.java", "WikiVectors.java", "perf/VectorDictionary.java"
     classpath = luceneFT
-    getDestinationDirectory().set(file(buildDir))
+    // the nightly benchmarks compile KNN into its own directory, so a failure here cannot break the other benchmarks
+    getDestinationDirectory().set(file(findProperty("knn.classes.dir") ?: buildDir))
     getOptions().sourcepath = files(srcDir)
 }
 

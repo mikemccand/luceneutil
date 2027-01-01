@@ -1,6 +1,7 @@
 apply from:"gradle/knn.gradle"
 
-def hasDefaults = rootProject.file("gradle.properties").exists()
+// passing -Pexternal.lucene.repo=/path/to/lucene also works, and then no gradle.properties is needed
+def hasDefaults = rootProject.file("gradle.properties").exists() || project.hasProperty("external.lucene.repo")
 
 configure(rootProject) {
     task localSettings() {
@@ -14,7 +15,6 @@ configure(rootProject) {
                 rootProject.file("gradle.properties").write("""
 # These settings have been generated automatically on the first run.
 external.lucene.repo=$parentDir
-lucene.version=11.0.0
 """, "UTF-8")
                 throw new GradleException("IMPORTANT. This is the first time you ran the build. " +
                         "I wrote some sane defaults (for this machine) to 'gradle.properties'. " +

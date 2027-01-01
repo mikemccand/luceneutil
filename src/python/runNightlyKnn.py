@@ -16,11 +16,11 @@ import knnPerfTest
 # twist and shout!
 knnPerfTest.NOISY = True
 
-PERF_EXE = shutil.which("perf")
+PERF_EXE = benchUtil.PERF_EXE
 PERF_STATS = constants.PERF_STATS
 
 if PERF_EXE is None:
-  print("WARNING: no perf executable; will not collect aggregate CPU profiling data")
+  print("WARNING: no usable perf executable; will not collect aggregate CPU profiling data")
 else:
   print(f"NOTE: perf executable is {PERF_EXE}; will collect aggregate CPU profiling data")
 
@@ -219,6 +219,19 @@ CHANGES = [
 ]
 
 
+def use_smoke_test_settings(lucene_checkout, num_vectors):
+  """Switches to a tiny run, just to test that everything here still works; see nightlyBench.py -debug."""
+  global REAL, LUCENE_CHECKOUT, INDEX_VECTORS_FILE, SEARCH_VECTORS_FILE, VECTORS_DIM, INDEX_NUM_VECTORS
+
+  # uncommitted changes are fine
+  REAL = False
+  LUCENE_CHECKOUT = lucene_checkout
+  INDEX_VECTORS_FILE = constants.VECTORS_DOCS_FILE
+  SEARCH_VECTORS_FILE = constants.VECTORS_QUERY_FILE
+  VECTORS_DIM = constants.VECTORS_DIMENSIONS
+  INDEX_NUM_VECTORS = num_vectors
+
+
 def get_git_revision(git_clone_path):
   # git is so weird, like this is intuitive?
   git_rev = subprocess.run(["git", "-C", git_clone_path, "rev-parse", "HEAD"], check=True, capture_output=True, encoding="utf-8").stdout.strip()
@@ -279,7 +292,7 @@ def main():
     all_results = run(".")
 
 
-def write_graph():
+def write_graph(reports_dir="/l/lucenenightly/docs"):
   series = {}
   timestamps = []
   luceneGitHashes = []
@@ -347,7 +360,7 @@ def write_graph():
     for label, points in series.items():
       print(f"{label} -> {points}")
 
-  with open("/l/lucenenightly/docs/knnResults.html", "w") as f:
+  with open(f"{reports_dir}/knnResults.html", "w") as f:
     f.write("""
 <html>
 <head>
@@ -700,9 +713,12 @@ def _run(results_dir):
 
   print(f"compile luceneutil KNN at {constants.BENCH_BASE_DIR}")
   os.chdir(constants.BENCH_BASE_DIR)
-  subprocess.check_call(["./gradlew", "compileKnn"])
+  # compile to our own directory, so a failure here cannot disturb the other benchmarks' classes in build/
+  knn_classes_dir = f"{constants.BENCH_BASE_DIR}/build/knn-classes"
+  subprocess.check_call(["./gradlew", f"-Pexternal.lucene.repo={LUCENE_CHECKOUT}", f"-Pknn.classes.dir={knn_classes_dir}", "compileKnn"])
 
-  cp = benchUtil.classPathToString(benchUtil.getClassPath(LUCENE_CHECKOUT) + (f"{constants.BENCH_BASE_DIR}/build",))
+  # our classes must come first
+  cp = benchUtil.classPathToString((knn_classes_dir, *benchUtil.getClassPath(LUCENE_CHECKOUT)))
 
   cmd = constants.JAVA_EXE.split(" ") + [
     "-cp",

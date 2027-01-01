@@ -42,6 +42,11 @@ CHANGES = [
   ("2023-02-13", "Cut over keyword fields to KeywordField"),
   ("2023-02-21", "GITHUB#12139: Skip the TokenStream overhead for simple keywords"),
   ("2025-02-10", "GITHUB#14176: Reduce virtual calls when visiting bpv24-encoded doc ids in BKD leaves"),
+  (
+    "2026-10-29",
+    "NOTE: from here until this bug was fixed (early January 2027), this benchmark accidentally kept testing an old Lucene 11.0.0 jar, built before Lucene's main became 12.0.0",
+    "2026-10-29 20:53:14",
+  ),
 ]
 
 reMergeTime = re.compile(r": (\d+) (?:ms|msec) to merge ([a-z ]+) \[(\d+) docs\]")

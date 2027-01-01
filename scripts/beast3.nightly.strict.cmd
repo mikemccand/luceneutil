@@ -20,6 +20,9 @@ DF_LOG_FILE="/l/logs.nightly/df_nightly_monitor.log"
 DF_BG_PID=$!
 echo "Started background df monitor with PID: $DF_BG_PID"
 
+# do not leave it running if we fail
+trap 'kill $DF_BG_PID 2>/dev/null || true' EXIT
+
 # since we check in each nightly all.log we can start anew each night:
 echo -n > /l/logs.nightly/all.log
 echo "start: disk usage on /l:" > /l/logs.nightly/all.log
@@ -81,7 +84,7 @@ df -h /l >> /l/logs.nightly/all.log
 #export PATH=$ANT_HOME/bin:$JAVA_HOME/bin:$GRADLE_HOME/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games
 
 export ANT_HOME=/usr/local/src/apache-ant-1.9.5
-export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
+export JAVA_HOME=/usr/lib/jvm/java-26-openjdk
 export GRADLE_HOME=/usr/local/src/gradle-2.9
 export PATH=$ANT_HOME/bin:$JAVA_HOME/bin:$GRADLE_HOME/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games
 
@@ -93,56 +96,66 @@ echo -e "\n\n$(date): now start nightly benchmarks"
 pkill java || true
 pkill mencoder || true
 
+# Gets this clone onto the latest main.  Local edits used to make git pull (and the whole night) fail, so first we set them
+# aside: "git stash list" shows them and "git stash pop" brings them back.  Network errors get two more tries.
+function update_clone() {
+  local clone_dir=$1
+  cd "$clone_dir"
+  if ! git diff --quiet HEAD; then
+    echo "WARNING: $clone_dir has local edits; now git stash them:"
+    git diff --stat HEAD
+    git stash push -m "set aside by nightly benchmarks $(date -Iseconds)"
+  fi
+  git checkout main
+  local attempt
+  for attempt in 1 2 3; do
+    if git pull --ff-only origin main; then
+      return 0
+    fi
+    echo "WARNING: git pull failed in $clone_dir (attempt $attempt of 3)"
+    sleep 60
+  done
+  return 1
+}
+
 #echo "now git pull and build Lucene JARs..."
-cd /l/trunk.nightly/lucene
-git checkout main
-git pull origin main
 #echo "NOTE: not git pulling!! -- fix me once we debug #14630"
+update_clone /l/trunk.nightly
+cd /l/trunk.nightly/lucene
 ../gradlew clean
 ../gradlew jar >> gradlew.jar.geo.log 2>&1
 
+update_clone /l/util.nightly
 cd /l/util.nightly
+
+echo "activate luceneutil venv"
+make env
+source .venv/bin/activate
 
 # Force clean compile
 rm -rf build || true
 mkdir build
 
-git pull origin main
-
-# Do this one first so the rsync run in nightlyBench.py picks up the chart:
-echo "Run gradle test"
-/usr/bin/python3 -u /l/util.nightly/src/python/runNightlyGradleTestPrecommit.py >> /l/logs.nightly/all.log 2>&1
-
-echo "Run lucene nightly"
-/usr/bin/python -uO /l/util.nightly/src/python/nightlyBench.py -run >> /l/logs.nightly/all.log 2>&1
-
-/usr/bin/python -uO /l/util.nightly/src/python/runAnalyzerPerf.py >> /l/logs.nightly/all.log 2>&1
-
-/usr/bin/python -uO /l/util.nightly/src/python/sumAnalyzerPerf.py >> /l/logs.nightly/all.log 2>&1
-
-echo
-echo "Run geo benches"
+# leftover geo indices
 rm -rf /b/osm?.*.small
-cd /l/trunk.nightly/lucene
-/usr/bin/python3 /l/util.nightly/src/python/runGeoBenches.py -nightly -reindex
-/usr/bin/python3 /l/util.nightly/src/python/writeGeoGraphs.py
+
+# Runs all benchmarks.  One that fails does not stop the others:
+STAGES_EXIT_CODE=0
+python3 -u /l/util.nightly/src/python/runNightlyStages.py >> /l/logs.nightly/all.log 2>&1 || STAGES_EXIT_CODE=$?
 
 echo
-echo "Run sparse NYC benches"
-cd /l/util.nightly
-/usr/bin/python3 -u src/python/sparsetaxis/nightly.py
-
-#/usr/bin/python3 -u systemtests/benchmark.py writeGraph -copy >> /l/logs.nightly/all.log 2>&1
-
 echo "Now rsync"
 date
 rsync --delete -lrtSO /l/logs.nightly/ /x/tmp/beast3.logs/logs.nightly/
 rsync --delete -lrtSO /l/reports.nightly/ /x/tmp/beast3.logs/reports.nightly/
 
-echo "Touch nightly marker file..."
-date
-
-touch /x/tmp/beast3.nightly.bench
+if [ $STAGES_EXIT_CODE -eq 0 ]; then
+  echo "Touch nightly marker file..."
+  date
+  touch /x/tmp/beast3.nightly.bench
+else
+  echo "Some benchmarks failed: do NOT touch nightly marker file"
+fi
 
 echo "Backup bench logs to /ssd/logs.nightly.bak"
 rsync -a /l/logs.nightly/ /ssd/logs.nightly.bak/
@@ -153,11 +166,12 @@ df -h /l >> /l/logs.nightly/all.log
 
 # Reclaim (terminate) the background process
 echo "Stopping background df process..."
-kill $DF_BG_PID 2>/dev/null
-wait $DF_BG_PID 2>/dev/null
+kill $DF_BG_PID 2>/dev/null || true
+# this returns the exit code of the process we just killed
+wait $DF_BG_PID 2>/dev/null || true
 
 echo "Background process stopped. Log file: $DF_LOG_FILE"
 echo "Sample output:"
 tail -3 "$DF_LOG_FILE"
 
-
+exit $STAGES_EXIT_CODE

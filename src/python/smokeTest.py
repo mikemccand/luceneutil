@@ -316,8 +316,8 @@ def describe_regold(regold_dir):
   run_id = os.environ.get("GITHUB_RUN_ID")
   if run_id is None:
     return f"cp {regold_dir}/* tests/"
-  # gh does not overwrite files
-  return f"rm tests/{EXPECTED_PATH.stem}* && gh run download {run_id} -R {os.environ['GITHUB_REPOSITORY']} -n {REGOLD_DIR_NAME} -D tests"
+  # not straight to tests/, since gh may refuse to overwrite files
+  return f"gh run download {run_id} -R {os.environ['GITHUB_REPOSITORY']} -n {REGOLD_DIR_NAME} -D {REGOLD_DIR_NAME} && mv {REGOLD_DIR_NAME}/* tests/ && rmdir {REGOLD_DIR_NAME}"
 
 
 def check_expected_results(base_dir, summary, top_hits, regold):
